@@ -3,12 +3,12 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('autoflow', {
   record: () => ipcRenderer.send('record'),
   stop: () => ipcRenderer.send('stop'),
+  pause: () => ipcRenderer.send('pause'),
   loop: () => ipcRenderer.send('loop'),
   save: () => ipcRenderer.send('save'),
   load: () => ipcRenderer.send('load'),
   setSpeed: (speed) => ipcRenderer.send('set-speed', speed),
   setRepeat: (count) => ipcRenderer.send('set-repeat', count),
-  setHumanize: (val) => ipcRenderer.send('set-humanize', val),
   setStartDelay: (val) => ipcRenderer.send('set-start-delay', val),
   setExpanded: (expanded) => ipcRenderer.send('set-expanded', expanded),
   getBuildInfo: () => ipcRenderer.invoke('get-build-info'),

@@ -2,6 +2,14 @@ const { app, BrowserWindow, ipcMain, dialog, globalShortcut } = require('electro
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto'); // used for deviceId generation
+const verify = require('./verify.cjs'); // opt-in per-click action-text verification
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Ctrl-held-during-click marks a click as "failproof" (verified) while recording.
+let markCtrlActive = false; // capture loop running while Ctrl is held
+let verifying = false; // an async verify is in flight during replay
+let skipLeftUp = 0; // pending left mouseups to skip (verified clicks are atomic)
+let playSession = 0; // bumped on every start/stop so a stale async verify can't resume a new session
 
 const POLAR_API_URL = 'https://api.polar.sh/v1/customer-portal/license-keys/validate';
 const POLAR_ORGANIZATION_ID = '80044d27-df19-48a9-af9f-466d4df38207';
@@ -111,11 +119,14 @@ let lastRecordedPos = { x: -1, y: -1 };
 let playbackSpeed = 1;
 let repeatCount = 0;
 let currentRepeat = 0;
-let humanize = true;
+let humanize = false; // jitter removed: replay lands exactly on the recorded pixels
 let startDelay = 0;
 let hotkeyPollInterval = null;
 let lastHotkeyStates = {};
 let playbackAbortFlag = false; // hard abort for instant stop
+let pauseRequested = false; // soft pause signal serviced by next tick / playLoop entry
+let paused = false; // playback halted mid-iteration, ready to resume
+let pausedState = null; // snapshot for resume from exact pause point
 
 // Configurable hotkeys (virtual key codes)
 let hotkeyRecord = 0x75; // F6
@@ -168,8 +179,11 @@ function handlePlayStopShortcut() {
     stopRecording();
     startPlayback();
   } else if (playing) {
-    log('HOTKEY', `${vkToName(hotkeyPlayStop)} → stop playback`);
-    stopPlayback();
+    log('HOTKEY', `${vkToName(hotkeyPlayStop)} → pause playback`);
+    pausePlayback();
+  } else if (paused) {
+    log('HOTKEY', `${vkToName(hotkeyPlayStop)} → resume playback`);
+    startPlayback();
   } else if (recordedActions.length > 0) {
     log('HOTKEY', `${vkToName(hotkeyPlayStop)} → start playback`);
     startPlayback();
@@ -498,8 +512,27 @@ function getKeyName(vk) {
   return SPECIAL_KEYS[vk] || `VK_${vk.toString(16)}`;
 }
 
+// Attach the cached (pre-click) action-text snapshot so replay verifies it.
+// verified is set ONLY together with expect, synchronously — never a post-click
+// capture and never a late mutation after recording stops.
+function markVerifiedClick(action) {
+  const e = verify.grabCachedExpect();
+  if (e) {
+    action.expect = e;
+    action.verified = true;
+    if (win) win.webContents.send('notify', 'Klik gemarkeerd (failproof)');
+  } else if (win) {
+    // Cache not primed yet: don't risk a post-click snapshot — tell the user.
+    win.webContents.send('notify', 'Niet gemarkeerd: hou Ctrl iets langer vast vóór de klik');
+  }
+}
+
 function startRecording() {
   if (recording || playing) return;
+  // a fresh recording invalidates any paused playback state
+  paused = false;
+  pausedState = null;
+  pauseRequested = false;
   recordedActions = [];
   recording = true;
   recordStartTime = Date.now();
@@ -524,6 +557,11 @@ function startRecording() {
     // CRITICAL: Skip recording when our own window is focused (prevents loop-button-click bug)
     const appFocused = isOurWindowFocused();
 
+    // Ctrl held (without Alt) arms failproof marking: keep a fresh action-box snapshot.
+    const markHeld = isKeyPressed(VK_CONTROL) && !isKeyPressed(VK_MENU);
+    if (markHeld && !markCtrlActive) { markCtrlActive = true; verify.startMarkCache(); }
+    else if (!markHeld && markCtrlActive) { markCtrlActive = false; verify.stopMarkCache(); }
+
     const dx = pos.x - lastRecordedPos.x, dy = pos.y - lastRecordedPos.y;
     if (dx * dx + dy * dy > 1) {
       recordedActions.push({ type: 'mousemove', timestamp: elapsed, x: pos.x, y: pos.y });
@@ -533,7 +571,11 @@ function startRecording() {
     // Only record mouse clicks when NOT clicking on our app
     if (!appFocused) {
       const leftDown = isKeyPressed(VK_LBUTTON), wasLeftDown = (lastMouseButtons & 1) !== 0;
-      if (leftDown && !wasLeftDown) recordedActions.push({ type: 'mousedown', timestamp: elapsed, x: pos.x, y: pos.y, button: 'left' });
+      if (leftDown && !wasLeftDown) {
+        const downAction = { type: 'mousedown', timestamp: elapsed, x: pos.x, y: pos.y, button: 'left' };
+        if (markHeld) markVerifiedClick(downAction); // Ctrl+click → failproof
+        recordedActions.push(downAction);
+      }
       else if (!leftDown && wasLeftDown) recordedActions.push({ type: 'mouseup', timestamp: elapsed, x: pos.x, y: pos.y, button: 'left' });
       const rightDown = isKeyPressed(VK_RBUTTON), wasRightDown = (lastMouseButtons & 2) !== 0;
       if (rightDown && !wasRightDown) recordedActions.push({ type: 'mousedown', timestamp: elapsed, x: pos.x, y: pos.y, button: 'right' });
@@ -573,16 +615,39 @@ function startRecording() {
 function stopRecording() {
   recording = false;
   if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
+  markCtrlActive = false;
+  verify.stopMarkCache();
   lastKeyStates = {};
-  log('RECORD', 'Stopped recording,', recordedActions.length, 'actions captured');
+  const verified = recordedActions.filter((a) => a.type === 'mousedown' && a.verified).length;
+  log('RECORD', 'Stopped recording,', recordedActions.length, 'actions captured,', verified, 'failproof clicks');
   if (win) win.webContents.send('action-count', recordedActions.length);
 }
 
 function startPlayback() {
   if (recordedActions.length === 0) { log('PLAY', 'No actions to play'); return; }
   if (playing) return;
+  if (paused && pausedState) {
+    const state = pausedState;
+    pausedState = null;
+    paused = false;
+    pauseRequested = false;
+    playing = true;
+    playbackAbortFlag = false;
+    verifying = false;
+    skipLeftUp = state.skipLeftUp || 0;
+    playSession++;
+    currentRepeat = state.currentRepeat;
+    log('PLAY', 'Resuming from paused state');
+    if (win) win.webContents.send('state-changed', 'playing');
+    if (state.atBoundary) playLoop();
+    else playLoop(state);
+    return;
+  }
   playing = true;
   playbackAbortFlag = false;
+  verifying = false;
+  skipLeftUp = 0;
+  playSession++;
   currentRepeat = 0;
   log('PLAY', 'Starting playback,', recordedActions.length, 'actions, speed:', playbackSpeed);
   if (win) win.webContents.send('state-changed', 'playing');
@@ -610,86 +675,154 @@ function sendRepeatStatus() {
   win.webContents.send('repeat-status', { current: currentRepeat + 1, total });
 }
 
-function playLoop() {
+function playLoop(resumeState) {
   if (!playing || playbackAbortFlag) return;
+  if (pauseRequested && !resumeState) {
+    // pause requested at iteration boundary — snapshot only the boundary state
+    pauseRequested = false;
+    paused = true;
+    playing = false;
+    pausedState = { atBoundary: true, currentRepeat };
+    log('PLAY', 'Paused at iteration boundary');
+    if (win) win.webContents.send('state-changed', 'idle');
+    if (win) win.webContents.send('notify', 'Paused');
+    return;
+  }
   sendRepeatStatus();
-  const startReal = Date.now();
-  const timingOffset = humanizeDelay();
-  let i = 0;
+  const session = playSession; // this loop belongs to one playback session
+  let startReal, timingOffset, actionTimingOffsets, wanderQueue, interpQueue;
+  let i, ii, wi;
 
-  const actionTimingOffsets = [];
-  if (humanize) {
-    let drift = 0;
-    for (let j = 0; j < recordedActions.length; j++) {
-      drift += clampedGauss(0, 1.5, -4, 4);
-      drift = Math.max(-8, Math.min(8, drift));
-      actionTimingOffsets.push(Math.round(drift));
-    }
+  if (resumeState) {
+    // resume from a paused snapshot — skip init and continue mid-iteration
+    i = resumeState.i;
+    ii = resumeState.ii;
+    wi = resumeState.wi;
+    timingOffset = resumeState.timingOffset;
+    actionTimingOffsets = resumeState.actionTimingOffsets;
+    wanderQueue = resumeState.wanderQueue;
+    interpQueue = resumeState.interpQueue;
+    skipLeftUp = resumeState.skipLeftUp || 0;
+    // re-anchor real-time so 'elapsed' continues at exactly the pause point
+    startReal = Date.now() - Math.floor(resumeState.elapsedAtPause / playbackSpeed);
+    log('PLAY', 'Resumed playback at action', i, '/', recordedActions.length);
   } else {
-    for (let j = 0; j < recordedActions.length; j++) actionTimingOffsets.push(0);
-  }
+    skipLeftUp = 0; // atomic-click skips never carry across iterations
+    startReal = Date.now(); // shifted forward by verification pauses to avoid catch-up bursts
+    timingOffset = humanizeDelay();
+    i = 0;
 
-  // Pre-compute idle wander
-  let wanderQueue = [];
-  if (humanize) {
-    let lastPos = recordedActions.length > 0 ? { x: recordedActions[0].x || 0, y: recordedActions[0].y || 0 } : { x: 0, y: 0 };
-    for (let j = 0; j < recordedActions.length; j++) {
-      const a = recordedActions[j];
-      if (a.x != null) lastPos = { x: a.x, y: a.y };
-      if (a.type === 'mousedown' || a.type === 'mouseup') {
-        let prevTime = 0;
-        for (let k = j - 1; k >= 0; k--) {
-          if (recordedActions[k].type !== 'mousemove') { prevTime = recordedActions[k].timestamp; break; }
-        }
-        const gap = a.timestamp - prevTime;
-        if (gap > 500) {
-          const wanders = generateIdleWander(lastPos.x, lastPos.y, a.x, a.y, gap / playbackSpeed);
-          let t = prevTime + 80;
-          for (const w of wanders) {
-            wanderQueue.push({ executeAt: t + timingOffset, x: w.x, y: w.y });
-            t += w.delay;
-          }
-        }
+    actionTimingOffsets = [];
+    if (humanize) {
+      let drift = 0;
+      for (let j = 0; j < recordedActions.length; j++) {
+        drift += clampedGauss(0, 1.5, -4, 4);
+        drift = Math.max(-8, Math.min(8, drift));
+        actionTimingOffsets.push(Math.round(drift));
       }
+    } else {
+      for (let j = 0; j < recordedActions.length; j++) actionTimingOffsets.push(0);
     }
-    wanderQueue.sort((a, b) => a.executeAt - b.executeAt);
-  }
-  let wi = 0;
 
-  // Pre-compute curved mouse interpolation
-  let interpQueue = [];
-  if (humanize) {
-    let lastMovePos = null;
-    let lastMoveTime = 0;
-    for (let j = 0; j < recordedActions.length; j++) {
-      const a = recordedActions[j];
-      if (a.type === 'mousemove') {
-        if (lastMovePos) {
-          const dist = Math.sqrt((a.x - lastMovePos.x)**2 + (a.y - lastMovePos.y)**2);
-          if (dist > 15) {
-            const steps = Math.min(8, Math.max(2, Math.floor(dist / 20)));
-            const curved = generateCurvedPath(lastMovePos.x, lastMovePos.y, a.x, a.y, steps);
-            const timeBetween = a.timestamp - lastMoveTime;
-            for (let s = 0; s < curved.length - 1; s++) {
-              const t = lastMoveTime + (timeBetween * (s + 1)) / (curved.length);
-              interpQueue.push({ executeAt: t, x: curved[s].x, y: curved[s].y });
+    // Pre-compute idle wander
+    wanderQueue = [];
+    if (humanize) {
+      let lastPos = recordedActions.length > 0 ? { x: recordedActions[0].x || 0, y: recordedActions[0].y || 0 } : { x: 0, y: 0 };
+      for (let j = 0; j < recordedActions.length; j++) {
+        const a = recordedActions[j];
+        if (a.x != null) lastPos = { x: a.x, y: a.y };
+        if (a.type === 'mousedown' || a.type === 'mouseup') {
+          let prevTime = 0;
+          for (let k = j - 1; k >= 0; k--) {
+            if (recordedActions[k].type !== 'mousemove') { prevTime = recordedActions[k].timestamp; break; }
+          }
+          const gap = a.timestamp - prevTime;
+          if (gap > 500) {
+            const wanders = generateIdleWander(lastPos.x, lastPos.y, a.x, a.y, gap / playbackSpeed);
+            let t = prevTime + 80;
+            for (const w of wanders) {
+              wanderQueue.push({ executeAt: t + timingOffset, x: w.x, y: w.y });
+              t += w.delay;
             }
           }
         }
-        lastMovePos = { x: a.x, y: a.y };
-        lastMoveTime = a.timestamp;
       }
+      wanderQueue.sort((a, b) => a.executeAt - b.executeAt);
     }
-    interpQueue.sort((a, b) => a.executeAt - b.executeAt);
+    wi = 0;
+
+    // Pre-compute curved mouse interpolation
+    interpQueue = [];
+    if (humanize) {
+      let lastMovePos = null;
+      let lastMoveTime = 0;
+      for (let j = 0; j < recordedActions.length; j++) {
+        const a = recordedActions[j];
+        if (a.type === 'mousemove') {
+          if (lastMovePos) {
+            const dist = Math.sqrt((a.x - lastMovePos.x)**2 + (a.y - lastMovePos.y)**2);
+            if (dist > 15) {
+              const steps = Math.min(8, Math.max(2, Math.floor(dist / 20)));
+              const curved = generateCurvedPath(lastMovePos.x, lastMovePos.y, a.x, a.y, steps);
+              const timeBetween = a.timestamp - lastMoveTime;
+              for (let s = 0; s < curved.length - 1; s++) {
+                const t = lastMoveTime + (timeBetween * (s + 1)) / (curved.length);
+                interpQueue.push({ executeAt: t, x: curved[s].x, y: curved[s].y });
+              }
+            }
+          }
+          lastMovePos = { x: a.x, y: a.y };
+          lastMoveTime = a.timestamp;
+        }
+      }
+      interpQueue.sort((a, b) => a.executeAt - b.executeAt);
+    }
+    ii = 0;
   }
-  let ii = 0;
+
+  // session !== playSession means a newer start/stop happened: this loop is stale.
+  function isAborted() { return !playing || playbackAbortFlag || session !== playSession; }
+
+  function safeStop(idx) {
+    log('VERIFY', 'Safe-stop: failproof click', idx, 'target not found, halting loop');
+    stopPlayback();
+    if (win) win.webContents.send('notify', `Gestopt: gemarkeerde klik ${idx} klopte niet (target niet gevonden)`);
+  }
+
+  // Verify the action text, re-find the target if needed, then click atomically.
+  async function runVerifiedClick(expect, baseX, baseY) {
+    const pos = await verify.findClickPosition(expect, baseX, baseY, moveMouse, isAborted);
+    if (!pos || isAborted()) return false;
+    moveMouse(pos.x, pos.y);
+    await sleep(20);
+    if (isAborted()) return false;
+    mouseDown('left');
+    await sleep(50);
+    mouseUp('left');
+    log('PLAY', 'verified click at', pos.x, pos.y);
+    return true;
+  }
 
   function tick() {
-    // CRITICAL: Check abort flag FIRST for instant stop
-    if (!playing || playbackAbortFlag) {
+    // CRITICAL: Check abort flag FIRST for instant stop (also bails if this loop is stale)
+    if (isAborted()) {
       log('PLAY', 'Playback tick aborted');
       return;
     }
+    if (pauseRequested) {
+      // soft pause — snapshot mid-iteration state so resume continues at the same action + elapsed
+      pauseRequested = false;
+      paused = true;
+      playing = false;
+      const elapsedAtPause = (Date.now() - startReal) * playbackSpeed;
+      pausedState = { i, ii, wi, timingOffset, actionTimingOffsets, wanderQueue, interpQueue, elapsedAtPause, skipLeftUp, currentRepeat };
+      if (playbackTimeout) { clearTimeout(playbackTimeout); playbackTimeout = null; }
+      log('PLAY', 'Paused at action', i, '/', recordedActions.length);
+      if (win) win.webContents.send('state-changed', 'idle');
+      if (win) win.webContents.send('notify', 'Paused');
+      return;
+    }
+    if (verifying) return; // an async verification is in flight; it will resume the loop
     if (isKeyPressed(VK_CONTROL) && isKeyPressed(VK_MENU)) { stopPlayback(); return; }
 
     const elapsed = (Date.now() - startReal) * playbackSpeed;
@@ -715,15 +848,41 @@ function playLoop() {
         const h = humanizeMove(action.x, action.y);
         moveMouse(h.x, h.y);
       } else if (action.type === 'mousedown') {
+        if (action.verified && action.expect) {
+          // Failproof click: pause the loop, verify the action text (re-find if
+          // needed), click atomically, resume. Skip the matching mouseup.
+          verifying = true;
+          skipLeftUp++;
+          i++; // consume this mousedown now; resume from the next action
+          const idx = i;
+          const pauseStart = Date.now();
+          runVerifiedClick(action.expect, action.x, action.y)
+            .then((ok) => {
+              verifying = false;
+              startReal += Date.now() - pauseStart; // keep the timeline aligned past the pause
+              if (!ok) { if (!isAborted()) safeStop(idx); return; }
+              if (!isAborted()) playbackTimeout = setTimeout(tick, 2);
+            })
+            .catch((err) => {
+              verifying = false;
+              log('VERIFY', 'verify error:', err && err.message);
+              if (!isAborted()) safeStop(idx);
+            });
+          return; // exit tick; the promise above resumes the loop
+        }
         // CLICK FIX: Move to exact position, small settle, then press
         moveMouse(action.x, action.y);
         mouseDown(action.button === 'right' ? 'right' : 'left');
         log('PLAY', 'mousedown', action.button || 'left', 'at', action.x, action.y);
       } else if (action.type === 'mouseup') {
-        // CLICK FIX: Ensure cursor is at exact same position before release
-        moveMouse(action.x, action.y);
-        mouseUp(action.button === 'right' ? 'right' : 'left');
-        log('PLAY', 'mouseup', action.button || 'left', 'at', action.x, action.y);
+        if (action.button === 'left' && skipLeftUp > 0) {
+          skipLeftUp--; // belongs to a verified atomic click; already released
+        } else {
+          // CLICK FIX: Ensure cursor is at exact same position before release
+          moveMouse(action.x, action.y);
+          mouseUp(action.button === 'right' ? 'right' : 'left');
+          log('PLAY', 'mouseup', action.button || 'left', 'at', action.x, action.y);
+        }
       } else if (action.type === 'scroll' && mouse_event_fn) {
         moveMouse(action.x, action.y);
         mouse_event_fn(0x0800, 0, 0, action.delta, 0);
@@ -758,9 +917,21 @@ function stopPlayback() {
   log('PLAY', 'Stopping playback');
   playbackAbortFlag = true; // instant abort signal
   playing = false;
+  paused = false;
+  pausedState = null;
+  pauseRequested = false;
+  verifying = false;
+  playSession++; // invalidate any in-flight verify promise so it can't resume
+  skipLeftUp = 0;
   if (playbackTimeout) { clearTimeout(playbackTimeout); playbackTimeout = null; }
   if (win) win.webContents.send('repeat-status', null);
   if (win) win.webContents.send('state-changed', 'idle');
+}
+
+function pausePlayback() {
+  if (!playing || paused) return;
+  log('PLAY', 'Pause requested');
+  pauseRequested = true;
 }
 
 function saveRecording() {
@@ -857,6 +1028,7 @@ Enjoy automating!`,
 
 app.whenReady().then(() => {
   const apiLoaded = initWinAPI();
+  verify.setLogger(log);
   showFirstRunDialog();
   createWindow();
   registerGlobalHotkeys();
@@ -888,7 +1060,7 @@ app.whenReady().then(() => {
         }
       }
 
-      // F7: Play/Stop toggle
+      // F7: Play/Pause toggle
       if (playKey && !wasPlay && (now - (hotkeyDebounce['play'] || 0)) > DEBOUNCE_MS) {
         hotkeyDebounce['play'] = now;
         if (recording) {
@@ -896,8 +1068,11 @@ app.whenReady().then(() => {
           stopRecording();
           startPlayback();
         } else if (playing) {
-          log('HOTKEY', 'F7 → stop playback');
-          stopPlayback();
+          log('HOTKEY', 'F7 → pause playback');
+          pausePlayback();
+        } else if (paused) {
+          log('HOTKEY', 'F7 → resume playback');
+          startPlayback();
         } else if (recordedActions.length > 0) {
           log('HOTKEY', 'F7 → start playback');
           startPlayback();
@@ -923,15 +1098,32 @@ app.whenReady().then(() => {
   ipcMain.on('stop', () => {
     log('IPC', 'stop');
     if (recording) { stopRecording(); if (win) win.webContents.send('state-changed', 'idle'); }
-    if (playing) stopPlayback();
+    if (playing) pausePlayback();
+    else if (paused) {
+      // second stop press while already paused → full reset to start
+      log('PLAY', 'Reset paused state to start');
+      paused = false;
+      pausedState = null;
+      pauseRequested = false;
+      if (win) win.webContents.send('notify', 'Reset to start');
+      if (win) win.webContents.send('repeat-status', null);
+    }
+  });
+  ipcMain.on('pause', () => {
+    log('IPC', 'pause');
+    if (playing) pausePlayback();
+    else if (paused) startPlayback();
   });
   ipcMain.on('loop', () => { log('IPC', 'loop'); stopRecording(); startPlayback(); });
   ipcMain.on('save', () => saveRecording());
   ipcMain.on('load', () => loadRecording());
   ipcMain.on('set-speed', (_e, speed) => { playbackSpeed = speed; });
   ipcMain.on('set-repeat', (_e, count) => { repeatCount = count; });
-  ipcMain.on('set-humanize', (_e, val) => { humanize = val; });
   ipcMain.on('set-start-delay', (_e, val) => { startDelay = val; });
+  // Failproof action-box calibration helpers
+  ipcMain.on('set-action-box', (_e, box) => verify.setActionBox(box));
+  ipcMain.handle('get-action-box', () => verify.getActionBox());
+  ipcMain.handle('verify-debug', async () => await verify.dumpDebug());
   ipcMain.on('set-expanded', (_e, expanded) => setWindowExpanded(expanded));
   ipcMain.on('minimize', () => { if (win) win.minimize(); });
   ipcMain.on('close-app', () => { if (win) win.close(); });

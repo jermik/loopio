@@ -3,6 +3,14 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
+const verify = require('./verify.cjs'); // opt-in per-click action-text verification
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Ctrl-held-during-click marks a click as "failproof" (verified) while recording.
+let markCtrlActive = false; // capture loop running while Ctrl is held
+let verifying = false; // an async verify is in flight during replay
+let skipLeftUp = 0; // pending left mouseups to skip (verified clicks are atomic)
+let playSession = 0; // bumped on every start/stop so a stale async verify can't resume a new session
 
 // --- TRIAL MODE ---
 const IS_TRIAL = true;
@@ -127,7 +135,7 @@ let lastRecordedPos = { x: -1, y: -1 };
 let playbackSpeed = 1;
 let repeatCount = 0;
 let currentRepeat = 0;
-let humanize = true;
+let humanize = false; // jitter removed: replay lands exactly on the recorded pixels
 let startDelay = 0;
 let hotkeyPollInterval = null;
 let lastHotkeyStates = {};
@@ -502,6 +510,27 @@ function getKeyName(vk) {
   return SPECIAL_KEYS[vk] || `VK_${vk.toString(16)}`;
 }
 
+// Attach the cached action-text snapshot to a click so replay verifies it.
+function markVerifiedClick(action) {
+  const e = verify.grabCachedExpect();
+  if (e) {
+    action.expect = e;
+    action.verified = true;
+    if (win) win.webContents.send('notify', 'Klik gemarkeerd (failproof)');
+    return;
+  }
+  // Cache not ready yet (clicked very fast): capture once and attach on resolve.
+  verify.captureExpect().then((exp) => {
+    if (exp) {
+      action.expect = exp;
+      action.verified = true;
+      if (win) win.webContents.send('notify', 'Klik gemarkeerd (failproof)');
+    } else if (win) {
+      win.webContents.send('notify', 'Failproof-markering mislukt: RuneLite niet gevonden');
+    }
+  });
+}
+
 function startRecording() {
   if (recording || playing) return;
   recordedActions = [];
@@ -528,6 +557,11 @@ function startRecording() {
     // CRITICAL: Skip recording when our own window is focused (prevents loop-button-click bug)
     const appFocused = isOurWindowFocused();
 
+    // Ctrl held (without Alt) arms failproof marking: keep a fresh action-box snapshot.
+    const markHeld = isKeyPressed(VK_CONTROL) && !isKeyPressed(VK_MENU);
+    if (markHeld && !markCtrlActive) { markCtrlActive = true; verify.startMarkCache(); }
+    else if (!markHeld && markCtrlActive) { markCtrlActive = false; verify.stopMarkCache(); }
+
     const dx = pos.x - lastRecordedPos.x, dy = pos.y - lastRecordedPos.y;
     if (dx * dx + dy * dy > 1) {
       recordedActions.push({ type: 'mousemove', timestamp: elapsed, x: pos.x, y: pos.y });
@@ -537,7 +571,11 @@ function startRecording() {
     // Only record mouse clicks when NOT clicking on our app
     if (!appFocused) {
       const leftDown = isKeyPressed(VK_LBUTTON), wasLeftDown = (lastMouseButtons & 1) !== 0;
-      if (leftDown && !wasLeftDown) recordedActions.push({ type: 'mousedown', timestamp: elapsed, x: pos.x, y: pos.y, button: 'left' });
+      if (leftDown && !wasLeftDown) {
+        const downAction = { type: 'mousedown', timestamp: elapsed, x: pos.x, y: pos.y, button: 'left' };
+        if (markHeld) markVerifiedClick(downAction); // Ctrl+click → failproof
+        recordedActions.push(downAction);
+      }
       else if (!leftDown && wasLeftDown) recordedActions.push({ type: 'mouseup', timestamp: elapsed, x: pos.x, y: pos.y, button: 'left' });
       const rightDown = isKeyPressed(VK_RBUTTON), wasRightDown = (lastMouseButtons & 2) !== 0;
       if (rightDown && !wasRightDown) recordedActions.push({ type: 'mousedown', timestamp: elapsed, x: pos.x, y: pos.y, button: 'right' });
@@ -577,8 +615,11 @@ function startRecording() {
 function stopRecording() {
   recording = false;
   if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
+  markCtrlActive = false;
+  verify.stopMarkCache();
   lastKeyStates = {};
-  log('RECORD', 'Stopped recording,', recordedActions.length, 'actions captured');
+  const verified = recordedActions.filter((a) => a.type === 'mousedown' && a.verified).length;
+  log('RECORD', 'Stopped recording,', recordedActions.length, 'actions captured,', verified, 'failproof clicks');
   if (win) win.webContents.send('action-count', recordedActions.length);
 }
 
@@ -590,6 +631,9 @@ async function startPlayback() {
   playing = true;
   startTrialConsumption();
   playbackAbortFlag = false;
+  verifying = false;
+  skipLeftUp = 0;
+  playSession++;
   currentRepeat = 0;
   log('PLAY', 'Starting playback,', recordedActions.length, 'actions, speed:', playbackSpeed);
   if (win) win.webContents.send('state-changed', 'playing');
@@ -620,7 +664,9 @@ function sendRepeatStatus() {
 function playLoop() {
   if (!playing || playbackAbortFlag) return;
   sendRepeatStatus();
-  const startReal = Date.now();
+  const session = playSession; // this loop belongs to one playback session
+  skipLeftUp = 0; // atomic-click skips never carry across iterations
+  let startReal = Date.now(); // shifted forward by verification pauses to avoid catch-up bursts
   const timingOffset = humanizeDelay();
   let i = 0;
 
@@ -691,12 +737,36 @@ function playLoop() {
   }
   let ii = 0;
 
+  // session !== playSession means a newer start/stop happened: this loop is stale.
+  function isAborted() { return !playing || playbackAbortFlag || session !== playSession; }
+
+  function safeStop(idx) {
+    log('VERIFY', 'Safe-stop: failproof click', idx, 'target not found, halting loop');
+    stopPlayback();
+    if (win) win.webContents.send('notify', `Gestopt: gemarkeerde klik ${idx} klopte niet (target niet gevonden)`);
+  }
+
+  // Verify the action text, re-find the target if needed, then click atomically.
+  async function runVerifiedClick(expect, baseX, baseY) {
+    const pos = await verify.findClickPosition(expect, baseX, baseY, moveMouse, isAborted);
+    if (!pos || isAborted()) return false;
+    moveMouse(pos.x, pos.y);
+    await sleep(20);
+    if (isAborted()) return false;
+    mouseDown('left');
+    await sleep(50);
+    mouseUp('left');
+    log('PLAY', 'verified click at', pos.x, pos.y);
+    return true;
+  }
+
   function tick() {
-    // CRITICAL: Check abort flag FIRST for instant stop
-    if (!playing || playbackAbortFlag) {
+    // CRITICAL: Check abort flag FIRST for instant stop (also bails if this loop is stale)
+    if (isAborted()) {
       log('PLAY', 'Playback tick aborted');
       return;
     }
+    if (verifying) return; // an async verification is in flight; it will resume the loop
     if (isKeyPressed(VK_CONTROL) && isKeyPressed(VK_MENU)) { stopPlayback(); return; }
 
     const elapsed = (Date.now() - startReal) * playbackSpeed;
@@ -722,15 +792,41 @@ function playLoop() {
         const h = humanizeMove(action.x, action.y);
         moveMouse(h.x, h.y);
       } else if (action.type === 'mousedown') {
+        if (action.verified && action.expect) {
+          // Failproof click: pause the loop, verify the action text (re-find if
+          // needed), click atomically, resume. Skip the matching mouseup.
+          verifying = true;
+          skipLeftUp++;
+          i++; // consume this mousedown now; resume from the next action
+          const idx = i;
+          const pauseStart = Date.now();
+          runVerifiedClick(action.expect, action.x, action.y)
+            .then((ok) => {
+              verifying = false;
+              startReal += Date.now() - pauseStart; // keep the timeline aligned past the pause
+              if (!ok) { if (!isAborted()) safeStop(idx); return; }
+              if (!isAborted()) playbackTimeout = setTimeout(tick, 2);
+            })
+            .catch((err) => {
+              verifying = false;
+              log('VERIFY', 'verify error:', err && err.message);
+              if (!isAborted()) safeStop(idx);
+            });
+          return; // exit tick; the promise above resumes the loop
+        }
         // CLICK FIX: Move to exact position, small settle, then press
         moveMouse(action.x, action.y);
         mouseDown(action.button === 'right' ? 'right' : 'left');
         log('PLAY', 'mousedown', action.button || 'left', 'at', action.x, action.y);
       } else if (action.type === 'mouseup') {
-        // CLICK FIX: Ensure cursor is at exact same position before release
-        moveMouse(action.x, action.y);
-        mouseUp(action.button === 'right' ? 'right' : 'left');
-        log('PLAY', 'mouseup', action.button || 'left', 'at', action.x, action.y);
+        if (action.button === 'left' && skipLeftUp > 0) {
+          skipLeftUp--; // belongs to a verified atomic click; already released
+        } else {
+          // CLICK FIX: Ensure cursor is at exact same position before release
+          moveMouse(action.x, action.y);
+          mouseUp(action.button === 'right' ? 'right' : 'left');
+          log('PLAY', 'mouseup', action.button || 'left', 'at', action.x, action.y);
+        }
       } else if (action.type === 'scroll' && mouse_event_fn) {
         moveMouse(action.x, action.y);
         mouse_event_fn(0x0800, 0, 0, action.delta, 0);
@@ -765,6 +861,9 @@ function stopPlayback() {
   log('PLAY', 'Stopping playback');
   playbackAbortFlag = true; // instant abort signal
   playing = false;
+  verifying = false;
+  playSession++; // invalidate any in-flight verify promise so it can't resume
+  skipLeftUp = 0;
   stopTrialConsumption();
   if (playbackTimeout) { clearTimeout(playbackTimeout); playbackTimeout = null; }
   if (win) win.webContents.send('repeat-status', null);
@@ -1069,6 +1168,7 @@ app.whenReady().then(async () => {
   if (IS_TRIAL && trialState.isExpired) return;
 
   const apiLoaded = initWinAPI();
+  verify.setLogger(log);
   showFirstRunDialog();
   createWindow();
   registerGlobalHotkeys();
@@ -1145,8 +1245,11 @@ app.whenReady().then(async () => {
   ipcMain.on('load', () => loadRecording());
   ipcMain.on('set-speed', (_e, speed) => { playbackSpeed = speed; });
   ipcMain.on('set-repeat', (_e, count) => { repeatCount = count; });
-  ipcMain.on('set-humanize', (_e, val) => { humanize = val; });
   ipcMain.on('set-start-delay', (_e, val) => { startDelay = val; });
+  // Failproof action-box calibration helpers
+  ipcMain.on('set-action-box', (_e, box) => verify.setActionBox(box));
+  ipcMain.handle('get-action-box', () => verify.getActionBox());
+  ipcMain.handle('verify-debug', async () => await verify.dumpDebug());
   ipcMain.on('set-expanded', (_e, expanded) => setWindowExpanded(expanded));
   ipcMain.on('get-trial-status', () => sendTrialStatus());
   ipcMain.handle('get-trial-status', async () => buildTrialStatusPayload());
