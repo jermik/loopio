@@ -38,7 +38,6 @@ declare global {
       load: () => void;
       setSpeed: (speed: number) => void;
       setRepeat: (count: number) => void;
-      setHumanize: (val: boolean) => void;
       setStartDelay: (val: number) => void;
       setExpanded: (expanded: boolean) => void;
       getBuildInfo: () => Promise<{ variant: 'trial' | 'full' }>;
@@ -154,7 +153,6 @@ const Index = () => {
   const [showOptions, setShowOptions] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [repeatCount, setRepeatCount] = useState(0);
-  const [humanize, setHumanize] = useState(true);
   const [startDelay, setStartDelayState] = useState(0);
   const [pinned, setPinned] = useState(true);
   const [notification, setNotification] = useState<string | null>(null);
@@ -213,7 +211,6 @@ const Index = () => {
 
   const handleSpeedChange = (val: number) => { setSpeed(val); window.autoflow?.setSpeed(val); };
   const handleRepeatChange = (val: number) => { setRepeatCount(val); window.autoflow?.setRepeat(val); };
-  const handleHumanizeChange = (val: boolean) => { setHumanize(val); window.autoflow?.setHumanize(val); };
   const handleStartDelayChange = (val: number) => { setStartDelayState(val); window.autoflow?.setStartDelay(val); };
 
   const openLibrary = () => {
@@ -418,21 +415,13 @@ const Index = () => {
               {startDelay === 0 ? "0s" : `${startDelay}s`}
             </span>
           </div>
-          {/* Humanize toggle */}
+          {/* Failproof hint */}
           <div className="flex items-center gap-2">
-            <span className="text-[10px] text-muted-foreground w-12">Human</span>
-            <button
-              onClick={() => handleHumanizeChange(!humanize)}
-              className={`text-[9px] px-2 py-0.5 rounded border transition-all ${
-                humanize
-                  ? "bg-primary/20 border-primary/50 text-primary"
-                  : "bg-secondary border-border text-muted-foreground"
-              }`}
-            >
-              {humanize ? "ON" : "OFF"}
-            </button>
-            <span className="text-[9px] text-muted-foreground">
-              {humanize ? "natural mouse jitter" : "exact replay"}
+            <span className="text-[10px] text-muted-foreground w-12">Failproof</span>
+            <span className="text-[9px] text-muted-foreground leading-snug">
+              Hou{" "}
+              <kbd className="px-1 py-0.5 rounded border border-primary/40 bg-primary/10 font-mono text-[8px] text-primary">Ctrl</kbd>
+              {" "}vast tijdens een klik → die klik wordt vooraf gecheckt
             </span>
           </div>
           {/* Configurable Hotkeys */}

@@ -21,11 +21,9 @@ const DEFAULT_THRESHOLD = 0.9;  // fraction of pixels that must match
 const COLOR_TOL = 60;           // per-pixel |dR|+|dG|+|dB| tolerance (particles/AA)
 const CAP_W = 2560, CAP_H = 1440;
 
-const NUDGE_STEP = 3;
-const NUDGE_MAX_RADIUS = 27;
-const NUDGE_MAX_POINTS = 30;
-const SETTLE_FIRST_MS = 60;
-const SETTLE_MS = 45;
+const SETTLE_FIRST_MS = 60;   // let the game render after the cursor arrives
+const RETRY_MS = 120;         // wait between in-place re-checks (covers lag)
+const VERIFY_ATTEMPTS = 8;    // ~1s total before safe-stop
 
 let WINDOW_NAME_RE = /runelite/i;
 let dumpedOnce = false;
@@ -53,6 +51,7 @@ async function captureWindow() {
 function cropBoxRel(img, rel) {
   if (!img) return null;
   const size = img.getSize();
+  if (rel.x < 0 || rel.y < 0) return null;
   if (rel.x + rel.w > size.width || rel.y + rel.h > size.height) return null;
   if (rel.w <= 0 || rel.h <= 0) return null;
   const box = img.crop({ x: rel.x, y: rel.y, width: rel.w, height: rel.h });
@@ -75,29 +74,45 @@ function compareBuffers(a, b, tol) {
 // Returns null if the RuneLite window/crop isn't available (caller leaves the
 // click unmarked, so it replays normally).
 async function captureExpect() {
-  const img = await captureWindow();
-  if (!img) return null;
-  if (!dumpedOnce) { dumpedOnce = true; writeDebugImages(img); }
-  const box = cropBoxRel(img, ACTION_BOX);
-  if (!box) return null;
-  return { rel: { ...ACTION_BOX }, thr: DEFAULT_THRESHOLD, b64: box.toBitmap().toString('base64') };
+  try {
+    const img = await captureWindow();
+    if (!img) return null;
+    if (!dumpedOnce) { dumpedOnce = true; writeDebugImages(img); }
+    const box = cropBoxRel(img, ACTION_BOX);
+    if (!box) return null;
+    return { rel: { ...ACTION_BOX }, thr: DEFAULT_THRESHOLD, b64: box.toBitmap().toString('base64') };
+  } catch (err) {
+    logFn('VERIFY', 'captureExpect error:', err.message);
+    return null;
+  }
 }
 
 // While the user holds Ctrl (about to mark a click), keep a fresh snapshot of the
 // action box so the click can grab the pre-click frame instantly.
 let markTimer = null;
 let cachedExpect = null;
+let markGen = 0; // generation token: in-flight captures can't repopulate a stopped cache
 function startMarkCache() {
   stopMarkCache();
   cachedExpect = null;
+  const gen = ++markGen;
   let busy = false;
-  markTimer = setInterval(async () => {
-    if (busy) return;
+  const grab = async () => {
+    if (busy || gen !== markGen) return;
     busy = true;
-    try { const e = await captureExpect(); if (e) cachedExpect = e; } finally { busy = false; }
-  }, 120);
+    try {
+      const e = await captureExpect();
+      if (e && gen === markGen) cachedExpect = e;
+    } catch (err) {
+      logFn('VERIFY', 'mark cache error:', err.message);
+    } finally {
+      busy = false;
+    }
+  };
+  grab(); // prime immediately so the cache is ready ASAP after Ctrl goes down
+  markTimer = setInterval(grab, 120);
 }
-function stopMarkCache() { if (markTimer) { clearInterval(markTimer); markTimer = null; } cachedExpect = null; }
+function stopMarkCache() { markGen++; if (markTimer) { clearInterval(markTimer); markTimer = null; } cachedExpect = null; }
 function grabCachedExpect() { return cachedExpect; }
 
 async function verifyExpect(expect) {
@@ -116,36 +131,24 @@ async function verifyExpect(expect) {
   }
 }
 
-function spiralOffsets(step, maxRadius, maxPoints) {
-  const pts = [[0, 0]];
-  for (let r = step; r <= maxRadius && pts.length < maxPoints; r += step) {
-    for (let a = 0; a < 8 && pts.length < maxPoints; a++) {
-      const ang = (a / 8) * Math.PI * 2;
-      pts.push([Math.round(Math.cos(ang) * r), Math.round(Math.sin(ang) * r)]);
-    }
-  }
-  return pts;
-}
-
-// Move the OS cursor to the recorded spot; nudge until the action text matches.
-// Leaves the cursor on the matching point. Returns { x, y } or null (safe-stop).
+// Move the OS cursor to the EXACTLY recorded spot (no wandering — that looks
+// bot-like) and check the action text. On a transient mismatch (lag) wait in
+// place and re-check a few times; never move off the recorded point. Returns
+// { x, y } when it matches, or null (caller safe-stops).
 async function findClickPosition(expect, baseX, baseY, moveMouse, isAborted) {
   const thr = expect.thr ?? DEFAULT_THRESHOLD;
-  const offsets = spiralOffsets(NUDGE_STEP, NUDGE_MAX_RADIUS, NUDGE_MAX_POINTS);
-  for (let k = 0; k < offsets.length; k++) {
+  moveMouse(baseX, baseY); // the recorded click position, nothing else
+  for (let attempt = 0; attempt < VERIFY_ATTEMPTS; attempt++) {
     if (isAborted && isAborted()) return null;
-    const x = baseX + offsets[k][0];
-    const y = baseY + offsets[k][1];
-    moveMouse(x, y);
-    await sleep(k === 0 ? SETTLE_FIRST_MS : SETTLE_MS);
+    await sleep(attempt === 0 ? SETTLE_FIRST_MS : RETRY_MS);
     if (isAborted && isAborted()) return null;
     const frac = await verifyExpect(expect);
     if (frac >= thr) {
-      if (k > 0) logFn('VERIFY', `re-found target after ${k} nudge(s) at`, x, y, `(${frac.toFixed(2)})`);
-      return { x, y };
+      if (attempt > 0) logFn('VERIFY', `matched after ${attempt} in-place retry(s) at`, baseX, baseY);
+      return { x: baseX, y: baseY };
     }
   }
-  logFn('VERIFY', 'no match within nudge range at', baseX, baseY);
+  logFn('VERIFY', 'action text never matched at', baseX, baseY, '- safe stop');
   return null;
 }
 

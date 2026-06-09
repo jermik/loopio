@@ -823,7 +823,7 @@ function playLoop(resumeState) {
       return;
     }
     if (verifying) return; // an async verification is in flight; it will resume the loop
-    if (isKeyPressed(VK_CONTROL) && isKeyPressed(VK_MENU)) { stopPlayback(); return; }
+    // Ctrl+Alt is a pause/resume toggle now (handled in the hotkey poll loop), not a hard stop.
 
     const elapsed = (Date.now() - startReal) * playbackSpeed;
 
@@ -1013,9 +1013,9 @@ If Windows showed a "protected your PC" warning, that's normal for unsigned indi
 
 🎮 HOTKEYS (default)
   F6 = Start/Stop Recording
-  F7 = Play/Stop Playback
-  Ctrl+Alt+L = Loop toggle
-  Ctrl+Alt = Emergency Stop
+  F7 = Play/Pause Playback
+  Ctrl+Alt = Pause/Resume
+  Ctrl+Alt+L = Start/Stop Loop
 
 Enjoy automating!`,
     buttons: ['Got it!'],
@@ -1079,18 +1079,41 @@ app.whenReady().then(() => {
         }
       }
 
-      // Ctrl+Alt+L: Loop toggle (stop recording + start loop)
+      // Ctrl+Alt+L: full Loop toggle — start when idle, hard-stop when running/paused.
       if (ctrlAltL && !wasCtrlAltL && (now - (hotkeyDebounce['ctrlAltL'] || 0)) > DEBOUNCE_MS) {
         hotkeyDebounce['ctrlAltL'] = now;
         if (recording) {
           log('HOTKEY', 'Ctrl+Alt+L → stop recording + start loop');
           stopRecording();
           startPlayback();
-        } else if (!playing && recordedActions.length > 0) {
+        } else if (playing || paused) {
+          log('HOTKEY', 'Ctrl+Alt+L → stop loop');
+          stopPlayback();
+        } else if (recordedActions.length > 0) {
           log('HOTKEY', 'Ctrl+Alt+L → start loop');
           startPlayback();
         }
       }
+
+      // Ctrl+Alt (without L): Pause ⇄ Resume toggle. Fires on RELEASE so that
+      // pressing Ctrl+Alt+L for the loop never registers as a pause on the way down.
+      const ctrlAltDown = isKeyPressed(VK_CONTROL) && isKeyPressed(VK_MENU);
+      const wasCtrlAlt = !!lastHotkeyStates['ctrlAlt'];
+      if (ctrlAltDown && !wasCtrlAlt) lastHotkeyStates['ctrlAltUsedL'] = false; // rising edge: fresh hold
+      if (ctrlAltDown && isKeyPressed(VK_L)) lastHotkeyStates['ctrlAltUsedL'] = true; // this hold is a Ctrl+Alt+L
+      if (!ctrlAltDown && wasCtrlAlt &&
+          !lastHotkeyStates['ctrlAltUsedL'] &&
+          (now - (hotkeyDebounce['ctrlAlt'] || 0)) > DEBOUNCE_MS) {
+        hotkeyDebounce['ctrlAlt'] = now;
+        if (playing) {
+          log('HOTKEY', 'Ctrl+Alt → pause playback');
+          pausePlayback();
+        } else if (paused) {
+          log('HOTKEY', 'Ctrl+Alt → resume playback');
+          startPlayback();
+        }
+      }
+      lastHotkeyStates['ctrlAlt'] = ctrlAltDown;
     }, 30);
   }
 

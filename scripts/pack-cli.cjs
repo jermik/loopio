@@ -23,6 +23,9 @@ fs.copyFileSync(mainSource, mainTarget);
 
 function resolvePackagerCli() {
   const candidates = [
+    // Prefer the JS/MJS entry so we can run it via node (no shell → safe with
+    // spaces in the path and ^ in --ignore args).
+    path.join(root, 'node_modules', '@electron', 'packager', 'bin', 'electron-packager.mjs'),
     path.join(root, 'node_modules', '@electron', 'packager', 'bin', 'electron-packager.js'),
     path.join(root, 'node_modules', '.bin', process.platform === 'win32' ? 'electron-packager.cmd' : 'electron-packager'),
   ];

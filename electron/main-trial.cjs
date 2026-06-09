@@ -510,25 +510,19 @@ function getKeyName(vk) {
   return SPECIAL_KEYS[vk] || `VK_${vk.toString(16)}`;
 }
 
-// Attach the cached action-text snapshot to a click so replay verifies it.
+// Attach the cached (pre-click) action-text snapshot so replay verifies it.
+// verified is set ONLY together with expect, synchronously — never a post-click
+// capture and never a late mutation after recording stops.
 function markVerifiedClick(action) {
   const e = verify.grabCachedExpect();
   if (e) {
     action.expect = e;
     action.verified = true;
     if (win) win.webContents.send('notify', 'Klik gemarkeerd (failproof)');
-    return;
+  } else if (win) {
+    // Cache not primed yet: don't risk a post-click snapshot — tell the user.
+    win.webContents.send('notify', 'Niet gemarkeerd: hou Ctrl iets langer vast vóór de klik');
   }
-  // Cache not ready yet (clicked very fast): capture once and attach on resolve.
-  verify.captureExpect().then((exp) => {
-    if (exp) {
-      action.expect = exp;
-      action.verified = true;
-      if (win) win.webContents.send('notify', 'Klik gemarkeerd (failproof)');
-    } else if (win) {
-      win.webContents.send('notify', 'Failproof-markering mislukt: RuneLite niet gevonden');
-    }
-  });
 }
 
 function startRecording() {
