@@ -1095,15 +1095,12 @@ app.whenReady().then(() => {
         }
       }
 
-      // Ctrl+Alt (without L): Pause ⇄ Resume toggle. Fires on RELEASE so that
-      // pressing Ctrl+Alt+L for the loop never registers as a pause on the way down.
-      const ctrlAltDown = isKeyPressed(VK_CONTROL) && isKeyPressed(VK_MENU);
+      // Ctrl+Alt (without L): Pause ⇄ Resume toggle. PRESS-edge so it reacts
+      // instantly; the !L exclusion keeps a Ctrl+Alt+L loop press from also pausing.
+      const ctrlAlt = isKeyPressed(VK_CONTROL) && isKeyPressed(VK_MENU) && !isKeyPressed(VK_L);
       const wasCtrlAlt = !!lastHotkeyStates['ctrlAlt'];
-      if (ctrlAltDown && !wasCtrlAlt) lastHotkeyStates['ctrlAltUsedL'] = false; // rising edge: fresh hold
-      if (ctrlAltDown && isKeyPressed(VK_L)) lastHotkeyStates['ctrlAltUsedL'] = true; // this hold is a Ctrl+Alt+L
-      if (!ctrlAltDown && wasCtrlAlt &&
-          !lastHotkeyStates['ctrlAltUsedL'] &&
-          (now - (hotkeyDebounce['ctrlAlt'] || 0)) > DEBOUNCE_MS) {
+      lastHotkeyStates['ctrlAlt'] = ctrlAlt;
+      if (ctrlAlt && !wasCtrlAlt && !recording && (now - (hotkeyDebounce['ctrlAlt'] || 0)) > DEBOUNCE_MS) {
         hotkeyDebounce['ctrlAlt'] = now;
         if (playing) {
           log('HOTKEY', 'Ctrl+Alt → pause playback');
@@ -1113,7 +1110,6 @@ app.whenReady().then(() => {
           startPlayback();
         }
       }
-      lastHotkeyStates['ctrlAlt'] = ctrlAltDown;
     }, 30);
   }
 
